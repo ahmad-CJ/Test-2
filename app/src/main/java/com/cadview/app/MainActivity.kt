@@ -8,6 +8,7 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
@@ -17,7 +18,10 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -30,9 +34,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -45,10 +50,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.*
 
-enum class Tool { PAN, MEASURE }
+enum class Tool { PAN, DIST, LENGTH, AREA }
 
 class Pal(val dark: Boolean) {
     val bg = (if (dark) 0xFF0C1520 else 0xFFF4F6F8).toInt()
@@ -73,7 +79,14 @@ class ViewerVM : ViewModel() {
     var fitTick by mutableIntStateOf(0)
     var mpts by mutableStateOf(listOf<Offset>())
 
-    fun addMeasure(p: Offset) { mpts = if (mpts.size >= 2) listOf(p) else mpts + p }
+    fun addMeasure(p: Offset) { mpts = if (tool == Tool.DIST && mpts.size >= 2) listOf(p) else mpts + p }
+
+    private fun show(d: Drawing, name: String) {
+        drawing = d; fileName = name; hidden = d.layers.values.filter { it.off }.map { it.name }.toSet()
+        mpts = emptyList(); tool = Tool.PAN; fitTick++
+    }
+    fun openSample(s: Sample) = show(s.build(), s.title)
+    fun close() { drawing = null; fileName = ""; mpts = emptyList(); tool = Tool.PAN }
 
     fun open(c: Context, uri: Uri) {
         busy = true; error = null
@@ -94,10 +107,23 @@ class ViewerVM : ViewModel() {
                     head.startsWith("AutoCAD Binary DXF") -> error("Binary DXF is not supported yet.")
                     else -> src
                 }
-                val d = dxf.inputStream().buffered().use { Dxf.parse(it) }
-                drawing = d; fileName = name; hidden = d.layers.values.filter { it.off }.map { it.name }.toSet()
-                mpts = emptyList(); tool = Tool.PAN; fitTick++
+                show(dxf.inputStream().buffered().use { Dxf.parse(it) }, name)
             } catch (t: Throwable) { error = t.message ?: "Could not open this file." }
+            busy = false
+        }
+    }
+
+    fun export(ctx: Context, share: Boolean) {
+        val d = drawing ?: return
+        val name = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "drawing" }
+        val hid = hidden
+        busy = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val f = File(ctx.cacheDir, "export/$name.pdf"); f.parentFile?.mkdirs()
+                Pdf.render(d, fileName.ifEmpty { name }, hid, f)
+                withContext(Dispatchers.Main) { if (share) Pdf.share(ctx, f, name) else Pdf.print(ctx, f, name) }
+            } catch (t: Throwable) { error = "PDF export failed: ${t.message}" }
             busy = false
         }
     }
@@ -107,6 +133,8 @@ class MainActivity : ComponentActivity() {
     private val vm: ViewerVM by viewModels()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        Ads.init(applicationContext)
         if (savedInstanceState == null) intent?.data?.let { vm.open(applicationContext, it) }
         setContent { App(vm) }
     }
@@ -117,46 +145,53 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun App(vm: ViewerVM) {
     val pal = Pal(vm.dark)
-    val scheme = if (vm.dark) darkColorScheme(primary = Color(pal.accent), background = Color(pal.bg), surface = Color(pal.panel), onSurface = Color(pal.ink), onBackground = Color(pal.ink))
-    else lightColorScheme(primary = Color(pal.accent), background = Color(pal.bg), surface = Color(pal.panel), onSurface = Color(pal.ink), onBackground = Color(pal.ink))
+    val scheme = if (vm.dark) darkColorScheme(primary = Color(pal.accent), onPrimary = Color(pal.bg), background = Color(pal.bg), surface = Color(pal.panel), onSurface = Color(pal.ink), onBackground = Color(pal.ink))
+    else lightColorScheme(primary = Color(pal.accent), onPrimary = Color.White, background = Color(pal.bg), surface = Color(pal.panel), onSurface = Color(pal.ink), onBackground = Color(pal.ink))
     MaterialTheme(colorScheme = scheme) {
         val ctx = LocalContext.current
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.open(ctx.applicationContext, u) }
+        val openFile = { picker.launch(arrayOf("*/*")) }
         var layersOpen by remember { mutableStateOf(false) }
+        var menu by remember { mutableStateOf(false) }
         val d = vm.drawing
         Scaffold(
+            containerColor = Color(pal.bg),
             topBar = {
                 TopAppBar(
                     title = { Text(vm.fileName.ifEmpty { "CAD Viewer" }, maxLines = 1, fontWeight = FontWeight.SemiBold) },
                     actions = {
-                        IconButton(onClick = { picker.launch(arrayOf("*/*")) }) { Icon(Icons.Outlined.FolderOpen, "Open drawing") }
-                        IconButton(onClick = { vm.dark = !vm.dark }) { Icon(if (vm.dark) Icons.Outlined.LightMode else Icons.Outlined.DarkMode, "Toggle theme") }
+                        IconButton(onClick = { openFile() }) { Icon(Icons.Outlined.FolderOpen, "Open drawing") }
+                        Box {
+                            IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "More") }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                if (d != null) {
+                                    DropdownMenuItem({ Text("Share as PDF") }, { menu = false; vm.export(ctx, true) }, leadingIcon = { Icon(Icons.Outlined.Share, null) })
+                                    DropdownMenuItem({ Text("Print") }, { menu = false; vm.export(ctx, false) }, leadingIcon = { Icon(Icons.Outlined.Print, null) })
+                                    DropdownMenuItem({ Text("Close drawing") }, { menu = false; vm.close() }, leadingIcon = { Icon(Icons.Outlined.Close, null) })
+                                }
+                                DropdownMenuItem({ Text(if (vm.dark) "Light theme" else "Dark theme") }, { menu = false; vm.dark = !vm.dark },
+                                    leadingIcon = { Icon(if (vm.dark) Icons.Outlined.LightMode else Icons.Outlined.DarkMode, null) })
+                            }
+                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(pal.panel), titleContentColor = Color(pal.ink), actionIconContentColor = Color(pal.ink))
                 )
             },
             bottomBar = {
+              Column {
+                AdBanner(if (d == null) Modifier.navigationBarsPadding() else Modifier)
                 if (d != null) NavigationBar(containerColor = Color(pal.panel)) {
                     NavigationBarItem(vm.tool == Tool.PAN, { vm.tool = Tool.PAN }, { Icon(Icons.Outlined.PanTool, null) }, label = { Text("Pan") })
-                    NavigationBarItem(vm.tool == Tool.MEASURE, { vm.tool = Tool.MEASURE; vm.mpts = emptyList() }, { Icon(Icons.Outlined.Straighten, null) }, label = { Text("Measure") })
+                    NavigationBarItem(vm.tool != Tool.PAN, { if (vm.tool == Tool.PAN) { vm.tool = Tool.DIST; vm.mpts = emptyList() } }, { Icon(Icons.Outlined.Straighten, null) }, label = { Text("Measure") })
                     NavigationBarItem(false, { layersOpen = true }, { Icon(Icons.Outlined.Layers, null) }, label = { Text("Layers") })
                     NavigationBarItem(false, { vm.fitTick++ }, { Icon(Icons.Outlined.FitScreen, null) }, label = { Text("Fit") })
                 }
+              }
             }
         ) { pad ->
             Box(Modifier.padding(pad).fillMaxSize().background(Color(pal.bg))) {
-                if (d == null) {
-                    Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("Open a drawing", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(8.dp))
-                        Text("DWG and DXF open directly. Files stay on your device.", color = Color(pal.ink).copy(alpha = .65f))
-                        Spacer(Modifier.height(20.dp))
-                        Button(onClick = { picker.launch(arrayOf("*/*")) }) { Text("Choose file") }
-                    }
-                } else {
-                    CadView(vm, d, pal)
-                    if (vm.tool == Tool.MEASURE) Readout(vm, pal)
-                }
+                if (d == null) Welcome(vm, pal) { openFile() }
+                else { CadView(vm, d, pal); if (vm.tool != Tool.PAN) MeasurePanel(vm, pal) }
                 if (vm.busy) CircularProgressIndicator(Modifier.align(Alignment.Center))
                 vm.error?.let {
                     Card(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
@@ -172,17 +207,91 @@ fun App(vm: ViewerVM) {
 }
 
 @Composable
-fun BoxScope.Readout(vm: ViewerVM, pal: Pal) {
-    val p = vm.mpts
-    val text = when (p.size) {
-        0 -> "Tap the first point. Corners and endpoints snap automatically."
-        1 -> "Tap the second point."
-        else -> { val dx = (p[1].x - p[0].x).toDouble(); val dy = (p[1].y - p[0].y).toDouble()
-            val a = (Math.toDegrees(atan2(dy, dx)) + 360) % 360
-            "Distance %.3f   Δx %.3f   Δy %.3f   Angle %.1f°".format(hypot(dx, dy), dx, dy, a) }
+fun Welcome(vm: ViewerVM, pal: Pal, onOpen: () -> Unit) {
+    val samples = remember { Samples.all().map { it to it.build() } }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(56.dp).clip(RoundedCornerShape(16.dp)).background(Color(pal.accent)), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Architecture, null, Modifier.size(32.dp), tint = Color(pal.bg))
+            }
+            Spacer(Modifier.width(14.dp))
+            Column {
+                Text("CAD Viewer", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("DWG & DXF drawings on your phone", color = Color(pal.ink).copy(alpha = .65f))
+            }
+        }
+        Spacer(Modifier.height(22.dp))
+        Feature(Icons.Outlined.FolderOpen, "Open DWG directly", "No conversion needed. Files are read on your device and never uploaded.", pal)
+        Feature(Icons.Outlined.Straighten, "Measure on site", "Distance, polyline length and area, with snapping to corners and endpoints.", pal)
+        Feature(Icons.Outlined.PictureAsPdf, "Share and print", "Export the drawing as a vector PDF, send it, or print it.", pal)
+        Spacer(Modifier.height(16.dp))
+        Button(onOpen, Modifier.fillMaxWidth().height(52.dp)) { Icon(Icons.Outlined.FolderOpen, null); Spacer(Modifier.width(8.dp)); Text("Open a drawing", fontWeight = FontWeight.SemiBold) }
+        Spacer(Modifier.height(28.dp))
+        Text("Or try a sample", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(10.dp))
+        samples.forEach { (s, d) ->
+            Card(onClick = { vm.openSample(s) }, Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Thumb(d, pal, Modifier.size(104.dp, 78.dp).clip(RoundedCornerShape(10.dp)).background(Color(pal.bg)))
+                    Spacer(Modifier.width(14.dp))
+                    Column { Text(s.title, fontWeight = FontWeight.SemiBold); Text(s.desc, fontSize = 13.sp, color = Color(pal.ink).copy(alpha = .65f)) }
+                }
+            }
+        }
     }
-    Surface(Modifier.align(Alignment.TopCenter).padding(10.dp), shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp), tonalElevation = 3.dp) {
-        Text(text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), fontSize = 13.sp)
+}
+
+@Composable
+fun Feature(icon: ImageVector, title: String, body: String, pal: Pal) {
+    Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.Top) {
+        Icon(icon, null, tint = Color(pal.accent), modifier = Modifier.padding(top = 2.dp).size(24.dp))
+        Spacer(Modifier.width(14.dp))
+        Column { Text(title, fontWeight = FontWeight.SemiBold); Text(body, fontSize = 13.sp, color = Color(pal.ink).copy(alpha = .65f)) }
+    }
+}
+
+@Composable
+fun Thumb(d: Drawing, pal: Pal, modifier: Modifier) {
+    val paths = remember(d, pal.dark) { buildPaths(d, emptySet(), pal) }
+    Canvas(modifier) {
+        val k = (min(size.width / max(d.w, 1e-9), size.height / max(d.h, 1e-9)) * 0.86).toFloat()
+        withTransform({ translate(size.width / 2f, size.height / 2f); scale(k, -k, Offset.Zero) }) {
+            for ((c, p) in paths) drawPath(p, Color(c), style = Stroke(width = 1.3f / k))
+        }
+    }
+}
+
+@Composable
+fun BoxScope.MeasurePanel(vm: ViewerVM, pal: Pal) {
+    val p = vm.mpts
+    fun dist(a: Offset, b: Offset) = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble())
+    val text = when (vm.tool) {
+        Tool.DIST -> if (p.size < 2) "Tap two points. Corners and endpoints snap automatically." else {
+            val dx = (p[1].x - p[0].x).toDouble(); val dy = (p[1].y - p[0].y).toDouble()
+            "Distance %.3f   Δx %.3f   Δy %.3f   Angle %.1f°".format(hypot(dx, dy), dx, dy, (Math.toDegrees(atan2(dy, dx)) + 360) % 360) }
+        Tool.LENGTH -> if (p.size < 2) "Tap points along the path." else "Length %.3f   (%d segments)".format((1 until p.size).sumOf { dist(p[it - 1], p[it]) }, p.size - 1)
+        Tool.AREA -> if (p.size < 3) "Tap at least three corners." else {
+            var a = 0.0; var per = 0.0
+            for (i in p.indices) { val q = p[(i + 1) % p.size]; a += p[i].x.toDouble() * q.y - q.x.toDouble() * p[i].y; per += dist(p[i], q) }
+            "Area %.3f   Perimeter %.3f".format(abs(a) / 2, per) }
+        Tool.PAN -> ""
+    }
+    Card(Modifier.align(Alignment.TopCenter).padding(10.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(vm.tool == Tool.DIST, { vm.tool = Tool.DIST; vm.mpts = emptyList() }, { Text("Distance") })
+                FilterChip(vm.tool == Tool.LENGTH, { vm.tool = Tool.LENGTH; vm.mpts = emptyList() }, { Text("Length") })
+                FilterChip(vm.tool == Tool.AREA, { vm.tool = Tool.AREA; vm.mpts = emptyList() }, { Text("Area") })
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Row {
+                TextButton({ vm.mpts = vm.mpts.dropLast(1) }, enabled = p.isNotEmpty()) { Text("Undo point") }
+                TextButton({ vm.mpts = emptyList() }, enabled = p.isNotEmpty()) { Text("Clear") }
+                Spacer(Modifier.weight(1f))
+                TextButton({ vm.tool = Tool.PAN; vm.mpts = emptyList() }) { Text("Done") }
+            }
+        }
     }
 }
 
@@ -233,12 +342,12 @@ fun buildPaths(d: Drawing, hidden: Set<String>, pal: Pal): Map<Int, Path> {
 fun CadView(vm: ViewerVM, d: Drawing, pal: Pal) {
     var s by remember(d) { mutableFloatStateOf(1f) }
     var off by remember(d) { mutableStateOf(Offset.Zero) }
-    var size by remember { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(d, size, vm.fitTick) {
-        if (size.width > 0) {
-            val k = (min(size.width / max(d.w, 1e-9), size.height / max(d.h, 1e-9)) * 0.9).toFloat()
+    var vsize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(d, vsize, vm.fitTick) {
+        if (vsize.width > 0) {
+            val k = (min(vsize.width / max(d.w, 1e-9), vsize.height / max(d.h, 1e-9)) * 0.9).toFloat()
             s = if (k.isFinite() && k > 0) k else 1f
-            off = Offset(size.width / 2f, size.height / 2f)
+            off = Offset(vsize.width / 2f, vsize.height / 2f)
         }
     }
     val paths = remember(d, vm.hidden, pal.dark) { buildPaths(d, vm.hidden, pal) }
@@ -247,7 +356,7 @@ fun CadView(vm: ViewerVM, d: Drawing, pal: Pal) {
     val tp = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
 
     fun onTap(p: Offset) {
-        if (vm.tool != Tool.MEASURE) return
+        if (vm.tool == Tool.PAN) return
         var best = Offset((p.x - off.x) / s, -(p.y - off.y) / s); var bd = 28f; var i = 0
         while (i < snaps.size) {
             val dd = hypot(snaps[i] * s + off.x - p.x, -snaps[i + 1] * s + off.y - p.y)
@@ -258,7 +367,7 @@ fun CadView(vm: ViewerVM, d: Drawing, pal: Pal) {
     }
 
     Canvas(
-        Modifier.fillMaxSize().onSizeChanged { size = it }
+        Modifier.fillMaxSize().onSizeChanged { vsize = it }
             .pointerInput(d) {
                 detectTransformGestures { c, pan, zoom, _ ->
                     val ns = (s * zoom).coerceIn(1e-5f, 1e8f)
@@ -277,7 +386,7 @@ fun CadView(vm: ViewerVM, d: Drawing, pal: Pal) {
                 if (t.layer in vm.hidden) continue
                 val px = (t.h * s).toFloat(); if (px < 6f || px > 2000f) continue
                 val sx = ((t.x - d.ox) * s + off.x).toFloat(); val sy = (-(t.y - d.oy) * s + off.y).toFloat()
-                if (sx < -400 || sy < -400 || sx > size.width + 400 || sy > size.height + 400) continue
+                if (sx < -400 || sy < -400 || sx > vsize.width + 400 || sy > vsize.height + 400) continue
                 tp.textSize = px; tp.color = pal.fix(d.colorOf(t, pal.ink))
                 tp.textAlign = when (t.ha) { 1 -> android.graphics.Paint.Align.CENTER; 2 -> android.graphics.Paint.Align.RIGHT; else -> android.graphics.Paint.Align.LEFT }
                 n.save(); n.rotate(-t.rot.toFloat(), sx, sy)
@@ -288,7 +397,11 @@ fun CadView(vm: ViewerVM, d: Drawing, pal: Pal) {
             }
         }
         val mp = vm.mpts.map { Offset(it.x * s + off.x, -it.y * s + off.y) }
-        if (mp.size == 2) drawLine(Color(pal.accent), mp[0], mp[1], strokeWidth = 3f)
+        if (mp.size >= 2) {
+            val path = Path().apply { moveTo(mp[0].x, mp[0].y); for (i in 1 until mp.size) lineTo(mp[i].x, mp[i].y); if (vm.tool == Tool.AREA && mp.size >= 3) close() }
+            if (vm.tool == Tool.AREA && mp.size >= 3) drawPath(path, Color(pal.accent).copy(alpha = .22f))
+            drawPath(path, Color(pal.accent), style = Stroke(width = 3f))
+        }
         mp.forEach { drawCircle(Color(pal.accent), 10f, it); drawCircle(Color(pal.bg), 4f, it) }
     }
 }
